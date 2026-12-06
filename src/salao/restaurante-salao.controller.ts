@@ -236,8 +236,8 @@ export class RestauranteSalaoController {
   }
 
   @Post('comandas/:id/restaurar')
-  restaurar(@Param('id', ParseIntPipe) id: number, @Body() body: { senha: string }, @Req() req: any) {
-    return this.service.restaurar(id, req.restaurantId, req.userId, body.senha);
+  restaurar(@Param('id', ParseIntPipe) id: number, @Body() body: { senha: string; itensNaoEnviar?: number[] }, @Req() req: any) {
+    return this.service.restaurar(id, req.restaurantId, req.userId, body.senha, body.itensNaoEnviar);
   }
 
   @Post('comandas/:id/reabrir')

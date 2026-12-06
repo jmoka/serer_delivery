@@ -1060,7 +1060,7 @@ export class SalaoPdvService {
   // restaurar é só carregar os dados de volta — não exige caixa aberto nem lança nada
   // no caixa (diferente de abrir/receber/pagar comanda nova). Exige senha, tentativa
   // única por original.
-  async restaurar(id: number, restaurantId: number, userId: string, senha: string) {
+  async restaurar(id: number, restaurantId: number, userId: string, senha: string, itensNaoEnviar: number[] = []) {
     await this.validarSenhaEstabelecimento(userId, senha);
 
     const original = await this.buscarComanda(id, restaurantId);
@@ -1109,12 +1109,19 @@ export class SalaoPdvService {
 
     const { data: itensOriginais, error: errBuscarItens } = await this.supabase.client
       .from('order_items')
-      .select('product_id, quantity, unit_price, observacao, combo_nome, combo_quantidade, adicionais')
+      .select('id, product_id, quantity, unit_price, observacao, combo_nome, combo_quantidade, adicionais')
       .eq('order_id', id);
     if (errBuscarItens) throw errBuscarItens;
 
     if (itensOriginais?.length) {
-      const novosItens = itensOriginais.map((i: any) => ({ ...i, order_id: nova.id, status: 'pendente' }));
+      const idsNaoEnviar = new Set(itensNaoEnviar);
+      // Item pode já ter sido produzido antes do cancelamento — operador decide item a
+      // item se precisa voltar pra cozinha/bar (status 'pendente') ou não ('sem_preparo',
+      // mesmo status usado quando o item entra marcado "já foi feito" na inclusão manual).
+      const novosItens = itensOriginais.map((i: any) => {
+        const { id: idOriginal, ...resto } = i;
+        return { ...resto, order_id: nova.id, status: idsNaoEnviar.has(idOriginal) ? 'sem_preparo' : 'pendente' };
+      });
       const { error: errItens } = await this.supabase.client.from('order_items').insert(novosItens);
       if (errItens) throw errItens;
 
