@@ -1995,12 +1995,38 @@ export class RestauranteService {
     return mapa;
   }
 
+  // Soma o valor (quantidade × preço) dos itens marcados cortesia por comanda — não entra
+  // em total_vendas/caixa (ver recalcularTotalSemCortesia em salao-pdv.service.ts), mas o
+  // fechamento precisa mostrar quanto foi dado de brinde, não só escondê-lo do faturamento.
+  private async buscarCortesiasPorComanda(
+    pedidos: any[],
+  ): Promise<Map<number, { total: number; itens: { nome: string; quantity: number; unit_price: number }[] }>> {
+    const idsComanda = pedidos.filter((p: any) => p.canal === 'presencial').map((p: any) => p.id);
+    const mapa = new Map<number, { total: number; itens: { nome: string; quantity: number; unit_price: number }[] }>();
+    if (!idsComanda.length) return mapa;
+
+    const { data } = await this.supabase.client
+      .from('order_items')
+      .select('order_id, quantity, unit_price, combo_nome, products(name)')
+      .in('order_id', idsComanda)
+      .eq('cortesia', true);
+
+    for (const i of (data ?? []) as any[]) {
+      const atual = mapa.get(i.order_id) ?? { total: 0, itens: [] };
+      atual.total += i.quantity * i.unit_price;
+      atual.itens.push({ nome: i.combo_nome ?? i.products?.name ?? 'Item', quantity: i.quantity, unit_price: i.unit_price });
+      mapa.set(i.order_id, atual);
+    }
+    return mapa;
+  }
+
   private calcularResumo(
     pedidos: any[],
     saidas: any[],
     valor_inicial: number,
     entradas: any[] = [],
     pagamentosPorComanda?: Map<number, { valor: number; valor_recebido?: number | null; forma_pagamento: string; taxa_cartao_valor?: number; taxa_cartao_prejuizo?: number }[]>,
+    cortesiasPorComanda?: Map<number, { total: number; itens: { nome: string; quantity: number; unit_price: number }[] }>,
   ) {
     const entregues = pedidos.filter((p) => this.STATUS_VENDA_FINALIZADA.includes(p.status));
     const total_saidas = saidas.reduce((s: number, e: any) => s + (e.valor ?? 0), 0);
@@ -2022,7 +2048,26 @@ export class RestauranteService {
     // salao.service.ts), então especie_calculada usa entradas_especie/saidas_especie,
     // não esse valor — contar os dois juntos duplicaria a entrada em espécie.
     let cash_recebido = 0;
+    let total_cortesias = 0;
+    const cortesias_itens: { order_id: number; numero_comanda: number | null; mesa: string | null; cliente_nome: string | null; nome: string; quantity: number; unit_price: number; valor: number; criado_em: string | null }[] = [];
     for (const p of entregues) {
+      if (p.canal === 'presencial') {
+        const cortesiaComanda = cortesiasPorComanda?.get(p.id);
+        total_cortesias += cortesiaComanda?.total ?? 0;
+        for (const item of cortesiaComanda?.itens ?? []) {
+          cortesias_itens.push({
+            order_id: p.id,
+            numero_comanda: p.numero_comanda ?? null,
+            mesa: p.mesas?.nome ?? (p.mesas?.numero != null ? `Mesa ${p.mesas.numero}` : null),
+            cliente_nome: p.cliente_mesa_nome ?? null,
+            nome: item.nome,
+            quantity: item.quantity,
+            unit_price: item.unit_price,
+            valor: parseFloat((item.quantity * item.unit_price).toFixed(2)),
+            criado_em: p.created_at ?? null,
+          });
+        }
+      }
       const pagamentosComanda = p.canal === 'presencial' ? pagamentosPorComanda?.get(p.id) : undefined;
       if (pagamentosComanda?.length) {
         for (const pag of pagamentosComanda) {
@@ -2105,6 +2150,8 @@ export class RestauranteService {
       saidas_pix,
       entradas_pix,
       cash_recebido,
+      total_cortesias: parseFloat(total_cortesias.toFixed(2)),
+      cortesias_itens,
     };
   }
 
@@ -2199,7 +2246,8 @@ export class RestauranteService {
     const saidas = (caixa.saidas ?? []) as any[];
     const entradas = (caixa.entradas ?? []) as any[];
     const pagamentosPorComanda = await this.buscarPagamentosPorComanda(pedidosBrutos);
-    const resumo = this.calcularResumo(pedidosBrutos, saidas, caixa.valor_inicial, entradas, pagamentosPorComanda);
+    const cortesiasPorComanda = await this.buscarCortesiasPorComanda(pedidosBrutos);
+    const resumo = this.calcularResumo(pedidosBrutos, saidas, caixa.valor_inicial, entradas, pagamentosPorComanda, cortesiasPorComanda);
 
     // Dá autonomia pro painel Delivery ver, sem abrir cada pedido, quais praças (Cozinha/
     // Bar/Drinks...) já terminaram e quais faltam antes de liberar pro motoboy.
@@ -2371,13 +2419,14 @@ export class RestauranteService {
     }
 
     const { data: todosPedidos } = await this.supabase.client
-      .from('orders').select('id, total, status, payment_method, canal, created_at, entrega_pagamento')
+      .from('orders').select('id, total, status, payment_method, canal, created_at, entrega_pagamento, numero_comanda, cliente_mesa_nome, mesas(numero, nome)')
       .or(`caixa_id.eq.${caixa.id},and(caixa_id.is.null,created_at.gte.${caixa.aberto_em})`);
 
     const saidas = (caixa.saidas ?? []) as any[];
     const entradas = (caixa.entradas ?? []) as any[];
     const pagamentosPorComanda = await this.buscarPagamentosPorComanda(todosPedidos ?? []);
-    const resumo = this.calcularResumo(todosPedidos ?? [], saidas, caixa.valor_inicial, entradas, pagamentosPorComanda);
+    const cortesiasPorComanda = await this.buscarCortesiasPorComanda(todosPedidos ?? []);
+    const resumo = this.calcularResumo(todosPedidos ?? [], saidas, caixa.valor_inicial, entradas, pagamentosPorComanda, cortesiasPorComanda);
     const fechado_em = new Date().toISOString();
 
     // Conferência: operador informa quanto contou; sistema compara com espécie calculada
@@ -2450,12 +2499,13 @@ export class RestauranteService {
 
     // Fechar caixa atual (com resumo)
     const { data: todosPedidos } = await this.supabase.client
-      .from('orders').select('id, total, status, payment_method, canal, created_at, entrega_pagamento')
+      .from('orders').select('id, total, status, payment_method, canal, created_at, entrega_pagamento, numero_comanda, cliente_mesa_nome, mesas(numero, nome)')
       .or(`caixa_id.eq.${caixa.id},and(caixa_id.is.null,created_at.gte.${caixa.aberto_em})`);
 
     const saidas = (caixa.saidas ?? []) as any[];
     const pagamentosPorComanda = await this.buscarPagamentosPorComanda(todosPedidos ?? []);
-    const resumo = this.calcularResumo(todosPedidos ?? [], saidas, caixa.valor_inicial, [], pagamentosPorComanda);
+    const cortesiasPorComanda = await this.buscarCortesiasPorComanda(todosPedidos ?? []);
+    const resumo = this.calcularResumo(todosPedidos ?? [], saidas, caixa.valor_inicial, [], pagamentosPorComanda, cortesiasPorComanda);
     const fechado_em = new Date().toISOString();
     await this.supabase.client.from('caixas')
       .update({ status: 'fechado', fechado_em, resumo }).eq('id', caixa.id);
@@ -2788,7 +2838,7 @@ export class RestauranteService {
   async getRelatorio(restaurantId: number, de: string, ate: string) {
     const { data: orders, error } = await this.supabase.client
       .from('orders')
-      .select('id, total, status, payment_method, canal, created_at, customer_id, gorjeta_valor, entrega_pagamento, customers(name), mesa_id, cliente_mesa_nome, garcom_id, aberto_por_nome, garcons(nome)')
+      .select('id, total, status, payment_method, canal, created_at, customer_id, gorjeta_valor, entrega_pagamento, customers(name), mesa_id, cliente_mesa_nome, numero_comanda, mesas(numero, nome), garcom_id, aberto_por_nome, garcons(nome)')
       .eq('restaurant_id', restaurantId)
       .gte('created_at', de)
       .lte('created_at', ate)
@@ -2824,13 +2874,13 @@ export class RestauranteService {
         pedidos: [],
         saidas: saidasVazio,
         fluxo_caixa: [],
-        resumo: { total_pedidos: 0, entregues: 0, cancelados: 0, em_andamento: 0, total_vendas: 0, ticket_medio: 0, por_pagamento: {}, total_saidas: totalSaidasVazio, total_comissao: 0, total_gorjeta: 0, total_gorjetas_pagas, total_comissoes_pagas, total_troco: 0, saldo_liquido: -totalSaidasVazio },
+        resumo: { total_pedidos: 0, entregues: 0, cancelados: 0, em_andamento: 0, total_vendas: 0, ticket_medio: 0, por_pagamento: {}, total_saidas: totalSaidasVazio, total_comissao: 0, total_gorjeta: 0, total_gorjetas_pagas, total_comissoes_pagas, total_troco: 0, saldo_liquido: -totalSaidasVazio, total_cortesias: 0, cortesias_itens: [] },
       };
     }
 
     const { data: allItems } = await this.supabase.client
       .from('order_items')
-      .select('id, order_id, product_id, quantity, unit_price')
+      .select('id, order_id, product_id, quantity, unit_price, combo_nome, cortesia')
       .in('order_id', orderIds);
 
     const productIds = [...new Set<number>((allItems ?? []).map((i: any) => i.product_id))];
@@ -2848,6 +2898,26 @@ export class RestauranteService {
     const pedidos = (orders ?? []).map((o: any) => ({ ...o, itens: itemsByOrder[o.id] ?? [] }));
 
     const entregues = pedidos.filter((p: any) => this.STATUS_VENDA_FINALIZADA.includes(p.status));
+    // Mesma regra de calcularResumo (caixa atual/histórico): item cortesia aparece pro
+    // cliente ver o que recebeu, mas não entra em total_vendas — só no resumo à parte.
+    const cortesias_itens: { order_id: number; numero_comanda: number | null; mesa: string | null; cliente_nome: string | null; nome: string; quantity: number; unit_price: number; valor: number; criado_em: string | null }[] = [];
+    for (const p of entregues) {
+      for (const item of p.itens ?? []) {
+        if (!item.cortesia) continue;
+        cortesias_itens.push({
+          order_id: p.id,
+          numero_comanda: p.numero_comanda ?? null,
+          mesa: p.mesas?.nome ?? (p.mesas?.numero != null ? `Mesa ${p.mesas.numero}` : null),
+          cliente_nome: p.customers?.name ?? p.cliente_mesa_nome ?? null,
+          nome: item.combo_nome ?? item.product_name,
+          quantity: item.quantity,
+          unit_price: item.unit_price,
+          valor: parseFloat((item.quantity * item.unit_price).toFixed(2)),
+          criado_em: p.created_at ?? null,
+        });
+      }
+    }
+    const total_cortesias = parseFloat(cortesias_itens.reduce((s, i) => s + i.valor, 0).toFixed(2));
     const cancelados = pedidos.filter((p: any) => p.status === 'canceled');
     const em_andamento = pedidos.filter((p: any) => !['canceled', 'delivered', 'paga'].includes(p.status));
     const nao_cancelados = pedidos.filter((p: any) => p.status !== 'canceled');
@@ -2954,6 +3024,8 @@ export class RestauranteService {
         total_comissoes_pagas,
         total_troco,
         saldo_liquido: total_vendas - total_saidas,
+        total_cortesias,
+        cortesias_itens,
       },
     };
   }

@@ -99,6 +99,18 @@ export class RestauranteSalaoController {
     return this.service.editarItem(id, req.restaurantId, itemId, body);
   }
 
+  // Cortesia: só o estabelecimento marca (guard da classe já exige RestaurantOwnerGuard) —
+  // o garçom não tem rota equivalente em salao.controller.ts.
+  @Patch('comandas/:id/itens/:itemId/cortesia')
+  marcarItemCortesia(
+    @Param('id', ParseIntPipe) id: number,
+    @Param('itemId', ParseIntPipe) itemId: number,
+    @Body() body: { cortesia: boolean },
+    @Req() req: any,
+  ) {
+    return this.service.marcarItemCortesia(id, req.restaurantId, itemId, !!body.cortesia);
+  }
+
   @Post('comandas/:id/itens/:itemId/incluir-mais')
   incluirMaisUnidade(
     @Param('id', ParseIntPipe) id: number,

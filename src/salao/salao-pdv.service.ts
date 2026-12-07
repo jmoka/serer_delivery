@@ -215,6 +215,16 @@ export class SalaoPdvService {
     return data;
   }
 
+  // Item cortesia conta no ticket pro cliente ver o que recebeu, mas nunca entra no
+  // total cobrado/caixa (ver migration order_items_cortesia). Centraliza aqui porque
+  // todo ponto que recalcula orders.total depois de mexer em order_items precisa
+  // excluir cortesia do jeito igual — somar diferente por lugar bagunçaria o saldo.
+  private async recalcularTotalSemCortesia(comandaId: number) {
+    const { data: todosItens } = await this.supabase.client.from('order_items').select('quantity, unit_price, cortesia').eq('order_id', comandaId);
+    const total = (todosItens ?? []).filter((i: any) => !i.cortesia).reduce((acc: number, i: any) => acc + i.quantity * i.unit_price, 0);
+    await this.supabase.client.from('orders').update({ total: parseFloat(total.toFixed(2)) }).eq('id', comandaId);
+  }
+
   private async buscarComanda(id: number, restaurantId: number) {
     const { data } = await this.supabase.client
       .from('orders')
@@ -231,7 +241,7 @@ export class SalaoPdvService {
     const comanda = await this.buscarComanda(id, restaurantId);
     const { data: itens } = await this.supabase.client
       .from('order_items')
-      .select('id, product_id, quantity, unit_price, observacao, combo_nome, combo_quantidade, status, enviado_em, entregue_garcom, impressora_id, products(name, image_url, impressoras(nome, setor))')
+      .select('id, product_id, quantity, unit_price, observacao, combo_nome, combo_quantidade, status, enviado_em, entregue_garcom, impressora_id, cortesia, products(name, image_url, impressoras(nome, setor))')
       .eq('order_id', id)
       .order('id', { ascending: true });
     const { data: pagamentos } = await this.supabase.client
@@ -646,18 +656,19 @@ export class SalaoPdvService {
       )
     ).flat();
 
-    const linhasDiretas: (ItemExpandido & { observacao?: string; nao_enviar_cozinha?: boolean })[] = itensDiretos.map((i) => ({
+    const linhasDiretas: (ItemExpandido & { observacao?: string; nao_enviar_cozinha?: boolean; cortesia?: boolean })[] = itensDiretos.map((i) => ({
       product_id: i.product_id as number,
       quantity: i.quantity,
       unit_price: precoVenda(prodMap[i.product_id as number]),
       observacao: i.observacao,
       nao_enviar_cozinha: i.nao_enviar_cozinha,
+      cortesia: i.cortesia,
     }));
 
     const linhasFinais = [...linhasDiretas, ...linhasCombo];
 
     const { error } = await this.supabase.client.from('order_items').insert(
-      linhasFinais.map((l) => ({
+      linhasFinais.map((l: any) => ({
         order_id: id,
         product_id: l.product_id,
         quantity: l.quantity,
@@ -666,15 +677,16 @@ export class SalaoPdvService {
         combo_nome: l.combo_nome ?? null,
         combo_quantidade: l.combo_quantidade ?? null,
         status: l.nao_enviar_cozinha ? 'sem_preparo' : 'pendente',
+        // Cortesia só existe nessa inserção (estabelecimento) — adicionarItens do
+        // garçom em salao.service.ts nunca lê/grava esse campo do item.
+        cortesia: !!l.cortesia,
       })),
     );
     if (error) throw error;
 
     await this.estoque.decrementarItens(linhasFinais);
 
-    const { data: todosItens } = await this.supabase.client.from('order_items').select('quantity, unit_price').eq('order_id', id);
-    const total = (todosItens ?? []).reduce((acc: number, i: any) => acc + i.quantity * i.unit_price, 0);
-    await this.supabase.client.from('orders').update({ total: parseFloat(total.toFixed(2)) }).eq('id', id);
+    await this.recalcularTotalSemCortesia(id);
 
     // Item fica pendente até o operador confirmar com "Enviar novos itens" (ver
     // enviarItensPendentes) — evita que a cozinha veja e logo em seguida perca um item
@@ -738,9 +750,32 @@ export class SalaoPdvService {
     }
 
     if (comanda.status !== 'paga') {
-      const { data: todosItens } = await this.supabase.client.from('order_items').select('quantity, unit_price').eq('order_id', comandaId);
-      const total = (todosItens ?? []).reduce((acc: number, i: any) => acc + i.quantity * i.unit_price, 0);
-      await this.supabase.client.from('orders').update({ total: parseFloat(total.toFixed(2)) }).eq('id', comandaId);
+      await this.recalcularTotalSemCortesia(comandaId);
+    }
+
+    return this.comandaDetalhe(comandaId, restaurantId);
+  }
+
+  // Marca/desmarca um item (recém-lançado ou já lançado antes) como cortesia — valor
+  // some do total cobrado/caixa mas continua na lista pro cliente ver o que recebeu de
+  // brinde, e aparece à parte no resumo de fechamento (ver calcularResumo). Mesma regra
+  // de status editável do editarItem — só a quantidade fica travada depois de paga,
+  // marcar cortesia é só rótulo, não precisa estar pendente.
+  async marcarItemCortesia(comandaId: number, restaurantId: number, itemId: number, cortesia: boolean) {
+    const comanda = await this.buscarComanda(comandaId, restaurantId);
+    const podeEditar = ['aberta', 'fechada_garcom'].includes(comanda.status)
+      || (comanda.is_venda_balcao && comanda.status === 'paga');
+    if (!podeEditar) throw new BadRequestException('Comanda já foi paga ou cancelada');
+
+    const { data: item } = await this.supabase.client
+      .from('order_items').select('id').eq('id', itemId).eq('order_id', comandaId).maybeSingle();
+    if (!item) throw new NotFoundException('Item não encontrado');
+
+    const { error } = await this.supabase.client.from('order_items').update({ cortesia }).eq('id', itemId);
+    if (error) throw error;
+
+    if (comanda.status !== 'paga') {
+      await this.recalcularTotalSemCortesia(comandaId);
     }
 
     return this.comandaDetalhe(comandaId, restaurantId);
@@ -759,7 +794,7 @@ export class SalaoPdvService {
 
     const { data: item } = await this.supabase.client
       .from('order_items')
-      .select('id, product_id, unit_price, observacao, combo_nome, combo_quantidade')
+      .select('id, product_id, unit_price, observacao, combo_nome, combo_quantidade, cortesia')
       .eq('id', itemId).eq('order_id', comandaId).maybeSingle();
     if (!item) throw new NotFoundException('Item não encontrado');
 
@@ -774,6 +809,9 @@ export class SalaoPdvService {
         combo_nome: item.combo_nome,
         combo_quantidade: item.combo_quantidade,
         status: 'pendente',
+        // Unidade extra do mesmo item herda cortesia — senão duplicava o produto cobrando
+        // a unidade nova de um item que o estabelecimento já tinha marcado como brinde.
+        cortesia: item.cortesia,
       })
       .select('id')
       .single();
@@ -781,9 +819,7 @@ export class SalaoPdvService {
 
     await this.estoque.decrementarItens([{ product_id: item.product_id, quantity: quantidade }]);
 
-    const { data: todosItens } = await this.supabase.client.from('order_items').select('quantity, unit_price').eq('order_id', comandaId);
-    const total = (todosItens ?? []).reduce((acc: number, i: any) => acc + i.quantity * i.unit_price, 0);
-    await this.supabase.client.from('orders').update({ total: parseFloat(total.toFixed(2)) }).eq('id', comandaId);
+    await this.recalcularTotalSemCortesia(comandaId);
 
     const { grupos } = await this.salaoService.enviarItemEspecifico(comandaId, comanda, novoItem.id);
 
@@ -809,9 +845,7 @@ export class SalaoPdvService {
 
     await this.estoque.restaurarItens([{ product_id: item.product_id, quantity: item.quantity }]);
 
-    const { data: todosItens } = await this.supabase.client.from('order_items').select('quantity, unit_price').eq('order_id', comandaId);
-    const total = (todosItens ?? []).reduce((acc: number, i: any) => acc + i.quantity * i.unit_price, 0);
-    await this.supabase.client.from('orders').update({ total: parseFloat(total.toFixed(2)) }).eq('id', comandaId);
+    await this.recalcularTotalSemCortesia(comandaId);
 
     return this.comandaDetalhe(comandaId, restaurantId);
   }
@@ -912,9 +946,7 @@ export class SalaoPdvService {
       .eq('order_id', origemId);
     if (errPagamentos) throw errPagamentos;
 
-    const { data: todosItens } = await this.supabase.client.from('order_items').select('quantity, unit_price').eq('order_id', destinoId);
-    const total = (todosItens ?? []).reduce((acc: number, i: any) => acc + i.quantity * i.unit_price, 0);
-    await this.supabase.client.from('orders').update({ total: parseFloat(total.toFixed(2)) }).eq('id', destinoId);
+    await this.recalcularTotalSemCortesia(destinoId);
 
     // Origem encerra sem itens — marcada como cancelada pra não sobrar comanda fantasma
     // nem duplicar nos relatórios (os itens/pagamentos já estão todos no destino agora).
@@ -970,13 +1002,8 @@ export class SalaoPdvService {
       .in('id', idsParaMover);
     if (errMove) throw errMove;
 
-    const { data: itensRestantes } = await this.supabase.client.from('order_items').select('quantity, unit_price').eq('order_id', origemId);
-    const totalOrigem = (itensRestantes ?? []).reduce((acc: number, i: any) => acc + i.quantity * i.unit_price, 0);
-    await this.supabase.client.from('orders').update({ total: parseFloat(totalOrigem.toFixed(2)) }).eq('id', origemId);
-
-    const { data: itensNovos } = await this.supabase.client.from('order_items').select('quantity, unit_price').eq('order_id', novaComanda.id);
-    const totalNova = (itensNovos ?? []).reduce((acc: number, i: any) => acc + i.quantity * i.unit_price, 0);
-    await this.supabase.client.from('orders').update({ total: parseFloat(totalNova.toFixed(2)) }).eq('id', novaComanda.id);
+    await this.recalcularTotalSemCortesia(origemId);
+    await this.recalcularTotalSemCortesia(novaComanda.id);
 
     return { ok: true, comanda_nova_id: novaComanda.id };
   }
@@ -1109,7 +1136,7 @@ export class SalaoPdvService {
 
     const { data: itensOriginais, error: errBuscarItens } = await this.supabase.client
       .from('order_items')
-      .select('id, product_id, quantity, unit_price, observacao, combo_nome, combo_quantidade, adicionais')
+      .select('id, product_id, quantity, unit_price, observacao, combo_nome, combo_quantidade, adicionais, cortesia')
       .eq('order_id', id);
     if (errBuscarItens) throw errBuscarItens;
 
@@ -1125,7 +1152,7 @@ export class SalaoPdvService {
       const { error: errItens } = await this.supabase.client.from('order_items').insert(novosItens);
       if (errItens) throw errItens;
 
-      const totalNovo = itensOriginais.reduce((acc: number, i: any) => acc + i.quantity * i.unit_price, 0);
+      const totalNovo = itensOriginais.filter((i: any) => !i.cortesia).reduce((acc: number, i: any) => acc + i.quantity * i.unit_price, 0);
       await this.supabase.client.from('orders').update({ total: parseFloat(totalNovo.toFixed(2)) }).eq('id', nova.id);
     }
 
@@ -1343,8 +1370,8 @@ export class SalaoPdvService {
   // pode ver o valor sugerido antes de confirmar, mas ainda pode ajustar na hora de pagar.
   async sugestaoGorjeta(id: number, restaurantId: number) {
     await this.buscarComanda(id, restaurantId);
-    const { data: itens } = await this.supabase.client.from('order_items').select('quantity, unit_price').eq('order_id', id);
-    const subtotal = (itens ?? []).reduce((acc: number, i: any) => acc + i.quantity * i.unit_price, 0);
+    const { data: itens } = await this.supabase.client.from('order_items').select('quantity, unit_price, cortesia').eq('order_id', id);
+    const subtotal = (itens ?? []).filter((i: any) => !i.cortesia).reduce((acc: number, i: any) => acc + i.quantity * i.unit_price, 0);
 
     const { data: restaurante } = await this.supabase.client
       .from('restaurants')
@@ -1372,7 +1399,7 @@ export class SalaoPdvService {
       throw new BadRequestException('Comanda já foi paga ou cancelada');
     }
 
-    const { data: itens } = await this.supabase.client.from('order_items').select('quantity, unit_price, status, entregue_garcom, products(name)').eq('order_id', id);
+    const { data: itens } = await this.supabase.client.from('order_items').select('quantity, unit_price, status, entregue_garcom, cortesia, products(name)').eq('order_id', id);
     // Venda balcão é a exceção: ali todo item fica pendente de propósito até esse exato
     // pagamento (ver `adicionarItens`), que é quem dispara o envio — não bloqueia. Comanda
     // normal já deveria ter mandado tudo antes via "Enviar novos itens".
@@ -1387,7 +1414,7 @@ export class SalaoPdvService {
     if ((itens ?? []).some((i: any) => ['preparando', 'pronto'].includes(i.status) && !i.entregue_garcom)) {
       throw new BadRequestException('Tem item pronto sem confirmar entrega: confirme a entrega antes de fechar a comanda');
     }
-    const subtotal = (itens ?? []).reduce((acc: number, i: any) => acc + i.quantity * i.unit_price, 0);
+    const subtotal = (itens ?? []).filter((i: any) => !i.cortesia).reduce((acc: number, i: any) => acc + i.quantity * i.unit_price, 0);
     const totalFinal = subtotal - (comanda.desconto_valor ?? 0) + (comanda.acrescimo_valor ?? 0);
 
     // Se já teve pagamento parcial (garçom ou caixa), só registra o que ainda falta —
@@ -1542,8 +1569,8 @@ export class SalaoPdvService {
     if (comanda.status !== 'paga') throw new BadRequestException('Só é possível reimprimir recibo de comanda já paga');
 
     const { data: itens } = await this.supabase.client
-      .from('order_items').select('quantity, unit_price, products(name)').eq('order_id', id);
-    const subtotal = (itens ?? []).reduce((acc: number, i: any) => acc + i.quantity * i.unit_price, 0);
+      .from('order_items').select('quantity, unit_price, cortesia, products(name)').eq('order_id', id);
+    const subtotal = (itens ?? []).filter((i: any) => !i.cortesia).reduce((acc: number, i: any) => acc + i.quantity * i.unit_price, 0);
 
     const { data: pagamentos } = await this.supabase.client
       .from('comanda_pagamentos')

@@ -20,6 +20,10 @@ export interface ItemComandaBody {
   // Item já foi feito/servido — só está sendo registrado na comanda, não deve
   // gerar ticket de preparo. Nasce em status 'sem_preparo' em vez de 'pendente'.
   nao_enviar_cozinha?: boolean;
+  // Cortesia (brinde, não cobra do cliente) — campo só existe no tipo compartilhado
+  // por conveniência de DTO; SalaoService (garçom) nunca lê, só SalaoPdvService
+  // (estabelecimento) honra isso. Garçom não marca cortesia mesmo que mande true.
+  cortesia?: boolean;
 }
 
 @Injectable()
@@ -258,7 +262,7 @@ export class SalaoService {
   // aplicada nos pagamentos feitos — pra "falta pagar" bater com a conta real, não
   // só o valor dos produtos (gorjeta/taxa de cartão eram ignoradas antes).
   async saldoDevedor(comandaId: number) {
-    const { data: itens } = await this.supabase.client.from('order_items').select('quantity, unit_price').eq('order_id', comandaId);
+    const { data: itens } = await this.supabase.client.from('order_items').select('quantity, unit_price, cortesia').eq('order_id', comandaId);
     const { data: comanda } = await this.supabase.client
       .from('orders')
       .select('desconto_valor, acrescimo_valor, gorjeta_valor')
@@ -266,7 +270,8 @@ export class SalaoService {
       .maybeSingle();
     const { data: pagamentos } = await this.supabase.client.from('comanda_pagamentos').select('valor, taxa_cartao_valor').eq('order_id', comandaId);
 
-    const subtotal = (itens ?? []).reduce((acc: number, i: any) => acc + i.quantity * i.unit_price, 0);
+    // Item cortesia não entra no que o cliente deve — some do subtotal cobrável.
+    const subtotal = (itens ?? []).filter((i: any) => !i.cortesia).reduce((acc: number, i: any) => acc + i.quantity * i.unit_price, 0);
     const totalTaxaCartao = (pagamentos ?? []).reduce((acc: number, p: any) => acc + (p.taxa_cartao_valor ?? 0), 0);
     const totalFinal = subtotal - (comanda?.desconto_valor ?? 0) + (comanda?.acrescimo_valor ?? 0) + (comanda?.gorjeta_valor ?? 0) + totalTaxaCartao;
     // total_pago tem que incluir a taxa de cada pagamento — ela já foi cobrada do
@@ -550,10 +555,12 @@ export class SalaoService {
   private async recalcularTotal(comandaId: number) {
     const { data: itens } = await this.supabase.client
       .from('order_items')
-      .select('quantity, unit_price')
+      .select('quantity, unit_price, cortesia')
       .eq('order_id', comandaId);
 
-    const total = (itens ?? []).reduce((acc, i: any) => acc + i.quantity * i.unit_price, 0);
+    // Item cortesia conta no ticket pro cliente ver o que recebeu, mas não entra no
+    // total cobrado/caixa — só o estabelecimento marca (ver SalaoPdvService.marcarItemCortesia).
+    const total = (itens ?? []).filter((i: any) => !i.cortesia).reduce((acc, i: any) => acc + i.quantity * i.unit_price, 0);
     await this.supabase.client
       .from('orders')
       .update({ total: parseFloat(total.toFixed(2)) })
@@ -683,7 +690,7 @@ export class SalaoService {
 
     const { data: itensOriginais } = await this.supabase.client
       .from('order_items')
-      .select('product_id, combo_id, quantity, unit_price, observacao, combo_nome, combo_quantidade')
+      .select('product_id, combo_id, quantity, unit_price, observacao, combo_nome, combo_quantidade, cortesia')
       .eq('order_id', comandaId);
 
     const inicioDoDia = new Date();
@@ -721,7 +728,7 @@ export class SalaoService {
       const { error: errItens } = await this.supabase.client.from('order_items').insert(novosItens);
       if (errItens) throw errItens;
 
-      const totalNovo = itensOriginais.reduce((acc: number, i: any) => acc + i.quantity * i.unit_price, 0);
+      const totalNovo = itensOriginais.filter((i: any) => !i.cortesia).reduce((acc: number, i: any) => acc + i.quantity * i.unit_price, 0);
       await this.supabase.client.from('orders').update({ total: parseFloat(totalNovo.toFixed(2)) }).eq('id', nova.id);
     }
 
@@ -858,7 +865,7 @@ export class SalaoService {
 
     const { data: itens, error } = await this.supabase.client
       .from('order_items')
-      .select('id, product_id, quantity, unit_price, observacao, combo_nome, combo_quantidade, status, enviado_em, entregue_garcom, products(name, image_url)')
+      .select('id, product_id, quantity, unit_price, observacao, combo_nome, combo_quantidade, status, enviado_em, entregue_garcom, cortesia, products(name, image_url)')
       .eq('order_id', comandaId)
       .order('id', { ascending: true });
     if (error) throw error;
@@ -878,7 +885,8 @@ export class SalaoService {
       .eq('id', comanda.restaurant_id)
       .maybeSingle();
     const percentual = restaurante?.gorjeta_percentual ?? 0;
-    const subtotalItens = (itens ?? []).reduce((acc: number, i: any) => acc + i.quantity * i.unit_price, 0);
+    // Cortesia não gera gorjeta sugerida — item não cobrado não entra na base do %.
+    const subtotalItens = (itens ?? []).filter((i: any) => !i.cortesia).reduce((acc: number, i: any) => acc + i.quantity * i.unit_price, 0);
     const gorjeta_sugestao = { percentual, valor_sugerido: parseFloat(((subtotalItens * percentual) / 100).toFixed(2)) };
     const taxa_cartao_percentual = restaurante?.taxa_cartao_percentual ?? 0;
 
