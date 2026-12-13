@@ -2025,7 +2025,7 @@ export class RestauranteService {
     saidas: any[],
     valor_inicial: number,
     entradas: any[] = [],
-    pagamentosPorComanda?: Map<number, { valor: number; valor_recebido?: number | null; forma_pagamento: string; taxa_cartao_valor?: number; taxa_cartao_prejuizo?: number }[]>,
+    pagamentosPorComanda?: Map<number, { valor: number; valor_recebido?: number | null; forma_pagamento: string; taxa_cartao_valor?: number; taxa_cartao_prejuizo?: number; criado_em?: string }[]>,
     cortesiasPorComanda?: Map<number, { total: number; itens: { nome: string; quantity: number; unit_price: number }[] }>,
   ) {
     const entregues = pedidos.filter((p) => this.STATUS_VENDA_FINALIZADA.includes(p.status));
@@ -2050,6 +2050,12 @@ export class RestauranteService {
     let cash_recebido = 0;
     let total_cortesias = 0;
     const cortesias_itens: { order_id: number; numero_comanda: number | null; mesa: string | null; cliente_nome: string | null; nome: string; quantity: number; unit_price: number; valor: number; criado_em: string | null }[] = [];
+    // Detalhe das vendas que compõem cada bucket de por_pagamento — pro "mostrar
+    // detalhado" do card Vendas por método de pagamento. orders.payment_method não é
+    // confiável pra comanda com pagamento dividido (só guarda resumo do último lançado,
+    // ver salao-pdv.service.ts), então usa pagamentosPorComanda (forma_pagamento real por
+    // lançamento) pra esses casos, igual ao resto desse loop.
+    const vendas_detalhe: Record<string, { order_id: number; numero_comanda: number | null; mesa: string | null; cliente_nome: string | null; valor: number; criado_em: string | null }[]> = {};
     for (const p of entregues) {
       if (p.canal === 'presencial') {
         const cortesiaComanda = cortesiasPorComanda?.get(p.id);
@@ -2074,23 +2080,41 @@ export class RestauranteService {
           const m = pag.forma_pagamento ?? 'outro';
           const taxa = pag.taxa_cartao_valor ?? 0;
           por_pagamento[m] = (por_pagamento[m] ?? 0) + (pag.valor ?? 0);
+          const detalheBase = {
+            order_id: p.id,
+            numero_comanda: p.numero_comanda ?? null,
+            mesa: p.mesas?.nome ?? (p.mesas?.numero != null ? `Mesa ${p.mesas.numero}` : null),
+            cliente_nome: p.cliente_mesa_nome ?? null,
+            criado_em: pag.criado_em ?? p.created_at ?? null,
+          };
           if (taxa > 0) {
             por_pagamento['taxa_cartao'] = (por_pagamento['taxa_cartao'] ?? 0) + taxa;
             taxa_por_forma[m] = (taxa_por_forma[m] ?? 0) + taxa;
+            (vendas_detalhe['taxa_cartao'] ??= []).push({ ...detalheBase, valor: taxa });
           }
           total_vendas += (pag.valor ?? 0) + taxa;
           if (m === 'cash') cash_recebido += pag.valor_recebido ?? pag.valor ?? 0;
+          (vendas_detalhe[m] ??= []).push({ ...detalheBase, valor: pag.valor ?? 0 });
         }
       } else {
         const m = p.payment_method ?? 'outro';
         const taxa = p.entrega_pagamento?.taxa_cartao_valor ?? 0;
         por_pagamento[m] = (por_pagamento[m] ?? 0) + (p.total ?? 0);
+        const detalheBase = {
+          order_id: p.id,
+          numero_comanda: null,
+          mesa: null,
+          cliente_nome: p.customers?.name ?? null,
+          criado_em: p.created_at ?? null,
+        };
         if (taxa > 0) {
           por_pagamento['taxa_cartao'] = (por_pagamento['taxa_cartao'] ?? 0) + taxa;
           taxa_por_forma[m] = (taxa_por_forma[m] ?? 0) + taxa;
+          (vendas_detalhe['taxa_cartao'] ??= []).push({ ...detalheBase, valor: taxa });
         }
         total_vendas += (p.total ?? 0) + taxa;
         if (m === 'cash') cash_recebido += p.total ?? 0;
+        (vendas_detalhe[m] ??= []).push({ ...detalheBase, valor: p.total ?? 0 });
       }
     }
 
@@ -2102,15 +2126,17 @@ export class RestauranteService {
       .reduce((s: number, e: any) => s + (e.valor ?? 0), 0);
     const especie_calculada = valor_inicial + entradas_especie - saidas_especie;
 
-    // Movimentos em Pix fora da venda em si — hoje só o troco devolvido via Pix (ver
-    // troco_via_pix em comanda_pagamentos/salao-pdv.service.ts), que sai do Pix do
+    // Movimentos em Pix fora da venda em si — hoje só o troco devolvido via Pix (tipo
+    // 'troco_pix', ver registrarSaidaCaixa em salao.service.ts), que sai do Pix do
     // estabelecimento sem passar pela espécie física. Não tem "fundo inicial" em Pix —
-    // pix_calculado é só o líquido desses ajustes (normalmente negativo).
+    // pix_calculado é só o líquido desse ajuste automático (normalmente negativo). Filtra
+    // por tipo, não só meio — sangria/adição MANUAL em Pix não é venda, entra só em
+    // ajuste_por_meio (senão contaria a sangria duas vezes aqui e lá).
     const saidas_pix = saidas
-      .filter((s: any) => s.meio === 'pix')
+      .filter((s: any) => s.meio === 'pix' && s.tipo === 'troco_pix')
       .reduce((s: number, e: any) => s + (e.valor ?? 0), 0);
     const entradas_pix = entradas
-      .filter((e: any) => e.meio === 'pix')
+      .filter((e: any) => e.meio === 'pix' && e.tipo === 'troco_pix')
       .reduce((s: number, e: any) => s + (e.valor ?? 0), 0);
     const pix_calculado = entradas_pix - saidas_pix;
 
@@ -2132,6 +2158,29 @@ export class RestauranteService {
       .filter((s: any) => s.tipo !== 'troco' && s.tipo !== 'estorno_pagamento')
       .reduce((s: number, e: any) => s + (e.valor ?? 0), 0);
 
+    // Ajuste líquido de sangria/adição manual por meio, pro card "Vendas por método de
+    // pagamento" mostrar saldo líquido ao lado do bruto (sangria de dinheiro deve reduzir
+    // o Dinheiro exibido, sangria de cartão reduzir Crédito/Débito, etc). Exclui os tipos
+    // automáticos que já representam a PRÓPRIA venda (venda_dinheiro/troco/troco_pix/
+    // estorno_*, ver comentários acima) — senão a venda seria descontada duas vezes.
+    const TIPOS_AUTO_SAIDA = new Set(['troco', 'troco_pix', 'estorno_pagamento']);
+    const TIPOS_AUTO_ENTRADA = new Set(['venda_dinheiro', 'estorno_troco']);
+    const ajusteLiquidoPorMeio = (meio: string) => {
+      const ent = entradas
+        .filter((e: any) => (e.meio ?? 'dinheiro') === meio && !TIPOS_AUTO_ENTRADA.has(e.tipo))
+        .reduce((s: number, e: any) => s + (e.valor ?? 0), 0);
+      const sai = saidas
+        .filter((s: any) => (s.meio ?? 'dinheiro') === meio && !TIPOS_AUTO_SAIDA.has(s.tipo))
+        .reduce((s: number, e: any) => s + (e.valor ?? 0), 0);
+      return ent - sai;
+    };
+    const ajuste_por_meio = {
+      dinheiro: ajusteLiquidoPorMeio('dinheiro'),
+      pix: ajusteLiquidoPorMeio('pix'),
+      credito: ajusteLiquidoPorMeio('credito'),
+      debito: ajusteLiquidoPorMeio('debito'),
+    };
+
     return {
       total_pedidos: pedidos.length,
       entregues: entregues.length,
@@ -2143,6 +2192,8 @@ export class RestauranteService {
       saldo: valor_inicial + total_vendas + entradas_saldo - saidas_saldo,
       por_pagamento,
       taxa_por_forma,
+      vendas_detalhe,
+      ajuste_por_meio,
       especie_calculada,
       saidas_especie,
       entradas_especie,
