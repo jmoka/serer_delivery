@@ -19,7 +19,17 @@ export class RedisService {
       maxRetriesPerRequest: 1,
       retryStrategy: () => 1000,
     });
-    this.client.on('error', (err) => this.logger.warn(`Redis indisponível: ${err.message}`));
+    // Sem Redis no ar, reconecta pra sempre (2FA strict precisa dele eventualmente) --
+    // mas loga só 1 vez até reconectar, não a cada tentativa de 1s.
+    let avisado = false;
+    this.client.on('error', (err) => {
+      if (avisado) return;
+      avisado = true;
+      this.logger.warn(`Redis indisponível: ${err.message}`);
+    });
+    this.client.on('connect', () => {
+      avisado = false;
+    });
   }
 
   // Cache é best-effort: sem REDIS_URL ou com Redis fora do ar, sempre cai pro caminho normal sem cache.
