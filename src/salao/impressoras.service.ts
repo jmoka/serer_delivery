@@ -13,6 +13,11 @@ export interface ImpressoraBody {
   icone?: string;
   espaco_corte_linhas?: number;
   espaco_inicio_linhas?: number;
+  // Variante exclusiva de outro ponto de preparo (ver migration
+  // ponto_preparo_exclusividade) -- preenchidos juntos: sem base_id, exclusivos
+  // não tem efeito nenhum (ninguém nunca é redirecionado pra cá).
+  ponto_preparo_base_id?: number | null;
+  garcons_exclusivos_ids?: number[];
 }
 
 @Injectable()
@@ -25,16 +30,52 @@ export class ImpressorasService {
   async listar(restaurantId: number) {
     const { data, error } = await this.supabase.client
       .from('impressoras')
-      .select('id, nome, setor, tipo_conexao, endereco, ativo, nome_sistema, token, ponto_preparo, icone, espaco_corte_linhas, espaco_inicio_linhas, created_at')
+      .select('id, nome, setor, tipo_conexao, endereco, ativo, nome_sistema, token, ponto_preparo, icone, espaco_corte_linhas, espaco_inicio_linhas, ponto_preparo_base_id, garcons_exclusivos_ids, created_at')
       .eq('restaurant_id', restaurantId)
       .order('created_at', { ascending: true });
     if (error) throw error;
     return data;
   }
 
+  // Base válida: qualquer impressora do mesmo restaurante, que não seja ela mesma
+  // nem já seja uma variante de outra (evita encadear Bar -> Bar 2 -> Bar 3). Não
+  // exige ponto_preparo=true -- Cozinha/Bar "de fábrica" têm tela fixa própria e
+  // nunca passaram pelo cadastro novo, mas continuam sendo impressoras normais e
+  // podem servir de base pra uma variante exclusiva igual qualquer outra.
+  private async validarPontoPreparoBase(restaurantId: number, baseId: number, idAtual?: number) {
+    if (idAtual && baseId === idAtual) throw new BadRequestException('Um ponto de preparo não pode ser variante de si mesmo');
+    const { data } = await this.supabase.client
+      .from('impressoras')
+      .select('id, ponto_preparo_base_id')
+      .eq('id', baseId)
+      .eq('restaurant_id', restaurantId)
+      .maybeSingle();
+    if (!data) throw new BadRequestException('Ponto de preparo base inválido');
+    if (data.ponto_preparo_base_id) throw new BadRequestException('Esse ponto já é uma variante exclusiva -- escolha o ponto base original');
+  }
+
+  private async validarGarcons(restaurantId: number, ids: number[]) {
+    if (!ids.length) return;
+    const { data, error } = await this.supabase.client
+      .from('garcons')
+      .select('id')
+      .eq('restaurant_id', restaurantId)
+      .in('id', ids);
+    if (error) throw error;
+    if ((data ?? []).length !== new Set(ids).size) {
+      throw new BadRequestException('Algum garçom selecionado não pertence a este restaurante');
+    }
+  }
+
   async criar(restaurantId: number, body: ImpressoraBody) {
     if (!body.nome || !body.setor) throw new BadRequestException('Nome e setor são obrigatórios');
     await this.planos.verificarLimiteImpressoras(restaurantId);
+
+    if (body.ponto_preparo_base_id) {
+      await this.validarPontoPreparoBase(restaurantId, body.ponto_preparo_base_id);
+      if (!body.garcons_exclusivos_ids?.length) throw new BadRequestException('Ponto variante exclusiva precisa de ao menos 1 garçom');
+    }
+    if (body.garcons_exclusivos_ids?.length) await this.validarGarcons(restaurantId, body.garcons_exclusivos_ids);
 
     const { data, error } = await this.supabase.client
       .from('impressoras')
@@ -47,6 +88,8 @@ export class ImpressorasService {
         nome_sistema: body.nome_sistema ?? null,
         ponto_preparo: body.ponto_preparo ?? false,
         icone: body.icone ?? 'ChefHat',
+        ponto_preparo_base_id: body.ponto_preparo_base_id ?? null,
+        garcons_exclusivos_ids: body.garcons_exclusivos_ids ?? [],
       })
       .select()
       .single();
@@ -67,6 +110,12 @@ export class ImpressorasService {
   async atualizar(id: number, restaurantId: number, body: Partial<ImpressoraBody>) {
     await this.garantirPertence(id, restaurantId);
 
+    if (body.ponto_preparo_base_id) {
+      await this.validarPontoPreparoBase(restaurantId, body.ponto_preparo_base_id, id);
+      if (!body.garcons_exclusivos_ids?.length) throw new BadRequestException('Ponto variante exclusiva precisa de ao menos 1 garçom');
+    }
+    if (body.garcons_exclusivos_ids?.length) await this.validarGarcons(restaurantId, body.garcons_exclusivos_ids);
+
     // Nunca repassar o body cru pro .update() — ImpressoraBody é interface, não
     // DTO validado, então um campo extra (ex. restaurant_id, token) no corpo da
     // requisição iria direto pro banco. Whitelist campo a campo, igual a criar().
@@ -81,6 +130,8 @@ export class ImpressorasService {
     if (body.icone !== undefined) campos.icone = body.icone;
     if (body.espaco_corte_linhas !== undefined) campos.espaco_corte_linhas = body.espaco_corte_linhas;
     if (body.espaco_inicio_linhas !== undefined) campos.espaco_inicio_linhas = body.espaco_inicio_linhas;
+    if (body.ponto_preparo_base_id !== undefined) campos.ponto_preparo_base_id = body.ponto_preparo_base_id;
+    if (body.garcons_exclusivos_ids !== undefined) campos.garcons_exclusivos_ids = body.garcons_exclusivos_ids;
 
     const { data, error } = await this.supabase.client
       .from('impressoras')

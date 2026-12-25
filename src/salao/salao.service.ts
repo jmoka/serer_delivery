@@ -1502,7 +1502,7 @@ export class SalaoService {
   private async processarEnvioPendentes(comandaId: number, comanda: any, itemIds?: number[]) {
     let query = this.supabase.client
       .from('order_items')
-      .select('id, product_id, quantity, observacao, products(name, description, impressora_id, impressoras(id, nome, setor, nome_sistema, espaco_corte_linhas, espaco_inicio_linhas))')
+      .select('id, product_id, quantity, observacao, products(name, description, impressora_id)')
       .eq('order_id', comandaId)
       .eq('status', 'pendente');
     if (itemIds?.length) query = query.in('id', itemIds);
@@ -1511,6 +1511,41 @@ export class SalaoService {
     if (!pendentes?.length) return { grupos: [] };
 
     const agora = new Date().toISOString();
+
+    // Ponto de preparo exclusivo: se o garçom dono da comanda está na lista de
+    // exclusivos de alguma variante do ponto base do item (ex.: "Bar 2" exclusivo
+    // do Robson, variante de "Bar"), o item é redirecionado pra variante em vez
+    // do ponto base. Sem variante que bata (ou comanda sem garçom, ex. balcão),
+    // segue pro ponto base normal.
+    const baseIds = [...new Set((pendentes as any[]).map((p) => p.products?.impressora_id).filter(Boolean))] as number[];
+    const overridePorBase = new Map<number, number>();
+    if (comanda.garcom_id && baseIds.length) {
+      const { data: variantes, error: errVar } = await this.supabase.client
+        .from('impressoras')
+        .select('id, ponto_preparo_base_id')
+        .eq('restaurant_id', comanda.restaurant_id)
+        .in('ponto_preparo_base_id', baseIds)
+        .contains('garcons_exclusivos_ids', [comanda.garcom_id]);
+      if (errVar) throw errVar;
+      for (const v of variantes ?? []) overridePorBase.set((v as any).ponto_preparo_base_id, (v as any).id);
+    }
+
+    const idsResolvidos = (pendentes as any[]).map((p) => {
+      const base = p.products?.impressora_id ?? null;
+      return base ? (overridePorBase.get(base) ?? base) : null;
+    });
+    const idsParaBuscar = [...new Set(idsResolvidos.filter((id): id is number => id != null))];
+    let impressorasInfo: any[] = [];
+    if (idsParaBuscar.length) {
+      const { data, error: errImp } = await this.supabase.client
+        .from('impressoras')
+        .select('id, nome, setor, nome_sistema, espaco_corte_linhas, espaco_inicio_linhas')
+        .in('id', idsParaBuscar);
+      if (errImp) throw errImp;
+      impressorasInfo = data ?? [];
+    }
+    const infoPorId = new Map<number, any>(impressorasInfo.map((i: any): [number, any] => [i.id, i]));
+
     await this.supabase.client
       .from('order_items')
       .update({ status: 'enviado', enviado_em: agora })
@@ -1519,25 +1554,23 @@ export class SalaoService {
         pendentes.map((p: any) => p.id),
       );
 
-    for (const item of pendentes as any[]) {
-      const impressoraId = item.products?.impressora_id ?? null;
+    const grupos = new Map<string, { setor: string; impressora_id: number | null; impressora_nome: string | null; nome_sistema: string | null; espaco_corte_linhas: number | null; espaco_inicio_linhas: number | null; itens: any[] }>();
+    for (let i = 0; i < (pendentes as any[]).length; i++) {
+      const item = (pendentes as any[])[i];
+      const impressoraId = idsResolvidos[i];
       if (impressoraId) {
         await this.supabase.client.from('order_items').update({ impressora_id: impressoraId }).eq('id', item.id);
       }
-    }
-
-    const grupos = new Map<string, { setor: string; impressora_id: number | null; impressora_nome: string | null; nome_sistema: string | null; espaco_corte_linhas: number | null; espaco_inicio_linhas: number | null; itens: any[] }>();
-    for (const item of pendentes as any[]) {
-      const impressora = item.products?.impressoras;
-      const chave = impressora?.id ? String(impressora.id) : 'sem-impressora';
+      const info = impressoraId ? infoPorId.get(impressoraId) : null;
+      const chave = impressoraId ? String(impressoraId) : 'sem-impressora';
       if (!grupos.has(chave)) {
         grupos.set(chave, {
-          setor: impressora?.setor ?? 'Sem setor',
-          impressora_id: impressora?.id ?? null,
-          impressora_nome: impressora?.nome ?? null,
-          nome_sistema: impressora?.nome_sistema ?? null,
-          espaco_corte_linhas: impressora?.espaco_corte_linhas ?? null,
-          espaco_inicio_linhas: impressora?.espaco_inicio_linhas ?? null,
+          setor: info?.setor ?? 'Sem setor',
+          impressora_id: impressoraId ?? null,
+          impressora_nome: info?.nome ?? null,
+          nome_sistema: info?.nome_sistema ?? null,
+          espaco_corte_linhas: info?.espaco_corte_linhas ?? null,
+          espaco_inicio_linhas: info?.espaco_inicio_linhas ?? null,
           itens: [],
         });
       }
