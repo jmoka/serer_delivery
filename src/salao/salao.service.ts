@@ -1,10 +1,12 @@
-import { BadRequestException, ForbiddenException, Injectable, NotFoundException } from '@nestjs/common';
+import { BadRequestException, ForbiddenException, Injectable, Logger, NotFoundException } from '@nestjs/common';
+import { ConfigService } from '@nestjs/config';
 import { SupabaseService } from '../supabase/supabase.service';
 import { EstoqueService } from '../estoque/estoque.service';
 import { CombosService, ItemExpandido } from '../combos/combos.service';
 import { GarcomTurnoService } from './garcom-turno.service';
 import { precoVenda } from '../common/preco.util';
 import { aplicarEspacoCorte, aplicarEspacoInicio } from './espaco-corte.util';
+import { WhatsappClient } from '../whatsapp/whatsapp.client';
 
 export interface AbrirComandaBody {
   mesa_id?: number;
@@ -28,11 +30,14 @@ export interface ItemComandaBody {
 
 @Injectable()
 export class SalaoService {
+  private readonly logger = new Logger(SalaoService.name);
+
   constructor(
     private supabase: SupabaseService,
     private estoque: EstoqueService,
     private combosService: CombosService,
     private garcomTurno: GarcomTurnoService,
+    private config: ConfigService,
   ) {}
 
   // Últimos 8 dígitos bastam pra casar apesar de variação de formato (com/sem
@@ -75,7 +80,10 @@ export class SalaoService {
   // cadastro de cliente independente de quem abriu a venda.
   async resolverOuCriarClienteComanda(restaurantId: number, nome: string, telefone: string): Promise<number | null> {
     const existente = await this.buscarClientePorTelefone(restaurantId, telefone);
-    if (existente) return existente.id;
+    if (existente) {
+      this.dispararBoasVindasRetorno(restaurantId, existente.id, nome, telefone).catch(() => {});
+      return existente.id;
+    }
 
     const digitos = this.normalizarTelefone(telefone);
     if (digitos.length < 8) return null;
@@ -92,7 +100,91 @@ export class SalaoService {
       .insert({ customer_id: novoCliente.id, restaurant_id: restaurantId })
       .throwOnError();
 
+    this.dispararBoasVindas(restaurantId, nome, telefone).catch(() => {});
+
     return novoCliente.id;
+  }
+
+  // Troca os placeholders comuns de mensagem (nome, restaurante, link do cardápio
+  // digital, redes sociais) — compartilhado entre boas-vindas de cliente novo e
+  // de cliente que voltou, mesmo catálogo de variáveis nos dois textos.
+  private montarMensagem(
+    template: string,
+    nome: string,
+    restaurante: { name: string | null; slug: string | null; instagram_url: string | null; facebook_url: string | null; tiktok_url: string | null },
+  ): string {
+    const frontendUrl = (this.config.get<string>('FRONTEND_URL') || 'https://pediuvai.com.br').replace(/\/$/, '');
+    const linkCardapio = restaurante.slug ? `${frontendUrl}/cardapio/${restaurante.slug}` : '';
+    return template
+      .replaceAll('{{nome}}', nome)
+      .replaceAll('{{restaurante}}', restaurante.name ?? '')
+      .replaceAll('{{link_cardapio}}', linkCardapio)
+      .replaceAll('{{instagram}}', restaurante.instagram_url ?? '')
+      .replaceAll('{{facebook}}', restaurante.facebook_url ?? '')
+      .replaceAll('{{tiktok}}', restaurante.tiktok_url ?? '');
+  }
+
+  // Reusa a mesma conexão WhatsApp (Evolution) já vinculada pelo Assistente IA em
+  // Configurações > Assistente — uma única conexão por restaurante serve tanto o
+  // atendimento quanto estas notificações, sem precisar de n8n externo.
+  private async enviarWhatsapp(restaurantId: number, telefone: string, mensagem: string): Promise<void> {
+    const evolutionUrl = this.config.get<string>('EVOLUTION_URL');
+    const evolutionKey = this.config.get<string>('EVOLUTION_KEY');
+    if (!evolutionUrl || !evolutionKey) return;
+
+    const { data: assistente } = await this.supabase.client
+      .from('assistentes_estabelecimento')
+      .select('whatsapp_evolution_instance, ativo_whatsapp')
+      .eq('restaurant_id', restaurantId)
+      .maybeSingle();
+    if (!assistente?.ativo_whatsapp || !assistente?.whatsapp_evolution_instance) return;
+
+    const telefoneDigitos = telefone.replace(/\D/g, '');
+    await new WhatsappClient(evolutionUrl, evolutionKey, assistente.whatsapp_evolution_instance)
+      .sendText(telefoneDigitos, mensagem)
+      .catch((e: any) => this.logger.warn(`Falha ao disparar WhatsApp (restaurante ${restaurantId}): ${e.message}`));
+  }
+
+  // Efeito colateral best-effort — nunca atrasa/derruba a abertura da comanda.
+  // Dono liga/desliga e edita o texto em Configurações > Garçom
+  // (boas_vindas_cliente_novo_ativo/mensagem_...).
+  private async dispararBoasVindas(restaurantId: number, nome: string, telefone: string): Promise<void> {
+    const { data: restaurante } = await this.supabase.client
+      .from('restaurants')
+      .select('name, slug, instagram_url, facebook_url, tiktok_url, boas_vindas_cliente_novo_ativo, mensagem_boas_vindas_cliente_novo')
+      .eq('id', restaurantId)
+      .maybeSingle();
+    if (!restaurante?.boas_vindas_cliente_novo_ativo || !restaurante?.mensagem_boas_vindas_cliente_novo) return;
+
+    const mensagem = this.montarMensagem(restaurante.mensagem_boas_vindas_cliente_novo, nome, restaurante);
+    await this.enviarWhatsapp(restaurantId, telefone, mensagem);
+  }
+
+  // Igual dispararBoasVindas, mas pra cliente JÁ cadastrado que abriu comanda de
+  // novo — no máximo 1x por dia por cliente (ver migration
+  // 20261229000005_restaurants_boas_vindas_cliente_retorno): se ele já teve
+  // alguma comanda hoje neste restaurante, não manda de novo.
+  private async dispararBoasVindasRetorno(restaurantId: number, customerId: number, nome: string, telefone: string): Promise<void> {
+    const { data: restaurante } = await this.supabase.client
+      .from('restaurants')
+      .select('name, slug, instagram_url, facebook_url, tiktok_url, boas_vindas_cliente_retorno_ativo, mensagem_boas_vindas_cliente_retorno')
+      .eq('id', restaurantId)
+      .maybeSingle();
+    if (!restaurante?.boas_vindas_cliente_retorno_ativo || !restaurante?.mensagem_boas_vindas_cliente_retorno) return;
+
+    const inicioDoDia = new Date();
+    inicioDoDia.setHours(0, 0, 0, 0);
+    const { count } = await this.supabase.client
+      .from('orders')
+      .select('id', { count: 'exact', head: true })
+      .eq('restaurant_id', restaurantId)
+      .eq('canal', 'presencial')
+      .eq('customer_id', customerId)
+      .gte('created_at', inicioDoDia.toISOString());
+    if ((count ?? 0) > 0) return;
+
+    const mensagem = this.montarMensagem(restaurante.mensagem_boas_vindas_cliente_retorno, nome, restaurante);
+    await this.enviarWhatsapp(restaurantId, telefone, mensagem);
   }
 
   async mesas(restaurantId: number) {

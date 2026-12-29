@@ -530,6 +530,15 @@ export class RestauranteController {
     return this.service.getRelatorioProdutos(req.restaurantId, de, ate);
   }
 
+  @Get('relatorio/custo-lucro')
+  relatorioCustoLucro(
+    @Req() req: any,
+    @Query('de') de: string,
+    @Query('ate') ate: string,
+  ) {
+    return this.service.getRelatorioCustoLucro(req.restaurantId, de, ate);
+  }
+
   // ── Combos ──────────────────────────────────────────────────────────────────
 
   @Get('combos')

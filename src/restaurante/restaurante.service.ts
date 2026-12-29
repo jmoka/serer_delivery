@@ -69,7 +69,7 @@ export class RestauranteService {
     // (GET /restaurante/config, ver getConfig() nesta mesma classe).
     const { data, error } = await this.supabase.client
       .from('restaurants')
-      .select('id, name, address, state, city, neighborhood, cep, lat, lng, lat_ajustado_manualmente, logo_url, slug, custom_domain, custom_domain_status, custom_domain_motivo_recusa, business_hours, comissao_pct, type_id, modulo_delivery, modulo_salao, modulo_gdoor, modulo_favicon_personalizado, modulo_servicos, modulo_pagamento_manual, modulo_assistente_ia, auto_atendimento_habilitado, permite_frete_embutido, whatsapp, instagram_url, facebook_url, created_at')
+      .select('id, name, address, state, city, neighborhood, cep, lat, lng, lat_ajustado_manualmente, logo_url, slug, custom_domain, custom_domain_status, custom_domain_motivo_recusa, business_hours, comissao_pct, type_id, modulo_delivery, modulo_salao, modulo_gdoor, modulo_favicon_personalizado, modulo_servicos, modulo_pagamento_manual, modulo_assistente_ia, auto_atendimento_habilitado, permite_frete_embutido, whatsapp, instagram_url, facebook_url, tiktok_url, despesas_fixas_pct, impostos_pct, boas_vindas_cliente_novo_ativo, mensagem_boas_vindas_cliente_novo, boas_vindas_cliente_retorno_ativo, mensagem_boas_vindas_cliente_retorno, created_at')
       .eq('user_id', userId)
       .maybeSingle();
 
@@ -1128,10 +1128,16 @@ export class RestauranteService {
 
   async updateEmpresa(
     restaurantId: number,
-    body: { name?: string; address?: string; state?: string; city?: string; neighborhood?: string; cep?: string; logo_url?: string; slug?: string; instagram_url?: string; facebook_url?: string },
+    body: { name?: string; address?: string; state?: string; city?: string; neighborhood?: string; cep?: string; logo_url?: string; slug?: string; instagram_url?: string; facebook_url?: string; tiktok_url?: string; despesas_fixas_pct?: number; impostos_pct?: number; boas_vindas_cliente_novo_ativo?: boolean; mensagem_boas_vindas_cliente_novo?: string; boas_vindas_cliente_retorno_ativo?: boolean; mensagem_boas_vindas_cliente_retorno?: string },
   ) {
     const campos: Record<string, any> = { updated_at: new Date().toISOString() };
     if (body.name !== undefined) campos.name = body.name;
+    if (body.despesas_fixas_pct !== undefined) campos.despesas_fixas_pct = body.despesas_fixas_pct;
+    if (body.impostos_pct !== undefined) campos.impostos_pct = body.impostos_pct;
+    if (body.boas_vindas_cliente_novo_ativo !== undefined) campos.boas_vindas_cliente_novo_ativo = body.boas_vindas_cliente_novo_ativo;
+    if (body.mensagem_boas_vindas_cliente_novo !== undefined) campos.mensagem_boas_vindas_cliente_novo = body.mensagem_boas_vindas_cliente_novo;
+    if (body.boas_vindas_cliente_retorno_ativo !== undefined) campos.boas_vindas_cliente_retorno_ativo = body.boas_vindas_cliente_retorno_ativo;
+    if (body.mensagem_boas_vindas_cliente_retorno !== undefined) campos.mensagem_boas_vindas_cliente_retorno = body.mensagem_boas_vindas_cliente_retorno;
     if (body.address !== undefined) campos.address = body.address;
     if (body.state !== undefined) campos.state = body.state;
     if (body.city !== undefined) campos.city = body.city;
@@ -1140,6 +1146,7 @@ export class RestauranteService {
     if (body.logo_url !== undefined) campos.logo_url = body.logo_url;
     if (body.instagram_url !== undefined) campos.instagram_url = body.instagram_url.trim() || null;
     if (body.facebook_url !== undefined) campos.facebook_url = body.facebook_url.trim() || null;
+    if (body.tiktok_url !== undefined) campos.tiktok_url = body.tiktok_url.trim() || null;
     if (body.slug !== undefined) {
       const slug = body.slug.trim().toLowerCase();
       if (!/^[a-z0-9]+(-[a-z0-9]+)*$/.test(slug) || slug.length < 3 || slug.length > 60) {
@@ -1152,7 +1159,7 @@ export class RestauranteService {
       .from('restaurants')
       .update(campos)
       .eq('id', restaurantId)
-      .select('id, name, address, state, city, neighborhood, cep, logo_url, slug, lat_ajustado_manualmente, instagram_url, facebook_url')
+      .select('id, name, address, state, city, neighborhood, cep, logo_url, slug, lat_ajustado_manualmente, instagram_url, facebook_url, tiktok_url')
       .maybeSingle();
 
     if (error) {
@@ -3610,6 +3617,73 @@ export class RestauranteService {
       vendas,
       lucro_total,
       receita_total,
+    };
+  }
+
+  // Relatório Custo e Lucro: resumo enxuto por período — valor vendido, custo de
+  // produto (CMV), comissão de garçom (valor real lançado), descontos, despesas
+  // fixas e impostos (% do valor vendido, configurados em restaurants), fechando
+  // em lucro líquido.
+  async getRelatorioCustoLucro(restaurantId: number, de: string, ate: string) {
+    const { data: restaurant } = await this.supabase.client
+      .from('restaurants')
+      .select('despesas_fixas_pct, impostos_pct')
+      .eq('id', restaurantId)
+      .single();
+
+    const { data: orders } = await this.supabase.client
+      .from('orders')
+      .select('id, total, desconto_valor')
+      .eq('restaurant_id', restaurantId)
+      .gte('created_at', de)
+      .lte('created_at', ate)
+      .in('status', this.STATUS_VENDA_FINALIZADA);
+
+    const valor_vendido = (orders ?? []).reduce((s: number, o: any) => s + (o.total ?? 0), 0);
+    const descontos = (orders ?? []).reduce((s: number, o: any) => s + (o.desconto_valor ?? 0), 0);
+
+    const orderIds = (orders ?? []).map((o: any) => o.id);
+    const { data: items } = orderIds.length
+      ? await this.supabase.client
+          .from('order_items')
+          .select('product_id, quantity')
+          .in('order_id', orderIds)
+      : { data: [] as any[] };
+
+    const { data: produtosCusto } = await this.supabase.client
+      .from('products')
+      .select('id, preco_custo')
+      .eq('restaurant_id', restaurantId);
+    const custoPorProduto = new Map<number, number>((produtosCusto ?? []).map((p: any) => [p.id, p.preco_custo ?? 0]));
+
+    const custo_produto = (items ?? []).reduce(
+      (s: number, i: any) => s + (i.quantity ?? 0) * (custoPorProduto.get(i.product_id) ?? 0),
+      0,
+    );
+
+    const { data: comissoes } = orderIds.length
+      ? await this.supabase.client
+          .from('garcom_comissoes_lancamentos')
+          .select('valor_calculado')
+          .in('order_id', orderIds)
+      : { data: [] as any[] };
+    const comissao_garcom = (comissoes ?? []).reduce((s: number, c: any) => s + (c.valor_calculado ?? 0), 0);
+
+    const despesas_fixas = (valor_vendido * (restaurant?.despesas_fixas_pct ?? 0)) / 100;
+    const impostos = (valor_vendido * (restaurant?.impostos_pct ?? 0)) / 100;
+
+    const lucro_liquido = valor_vendido - custo_produto - comissao_garcom - descontos - despesas_fixas - impostos;
+
+    return {
+      valor_vendido,
+      custo_produto,
+      comissao_garcom,
+      descontos,
+      despesas_fixas,
+      impostos,
+      lucro_liquido,
+      despesas_fixas_pct: restaurant?.despesas_fixas_pct ?? 0,
+      impostos_pct: restaurant?.impostos_pct ?? 0,
     };
   }
 
